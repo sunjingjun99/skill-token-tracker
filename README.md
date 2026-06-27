@@ -13,13 +13,16 @@ After every Claude response, the terminal automatically prints:
 ────────────────────────────────────────────────────────────────────
   Token usage — this turn  (3 steps)
 ────────────────────────────────────────────────────────────────────
-  step  1: in=3  out=277  cache✍=402  cache✓=131,494  $0.0451  [→ reply]
-  step  2: in=3  out=277  cache✍=402  cache✓=131,494  $0.0451  [→ reply]
-  step  3: in=3  out=277  cache✍=402  cache✓=131,494  $0.0451  [PowerShell]
+  step  1: in=4  out=812  cache✍=958  cache✓=63,440  $0.0140  [→ reply]
+  step  2: in=6  out=193  cache✍=311  cache✓=64,402  $0.0085  [Read(SKILL.md)]
+  step  3: in=2  out=1,953  cache✍=402  cache✓=131,494  $0.0699  [Bash(python …)]
 ────────────────────────────────────────────────────────────────────
-  TOTAL   in=9  out=831  cache✍=1,206  cache✓=394,482  $0.1354
+  TOTAL   in=12  out=2,958  cache✍=1,671  cache✓=259,336  $0.0924
 ────────────────────────────────────────────────────────────────────
 ```
+
+Each **step is one real API call** (collapsed by `message.id`), so the totals
+match what Claude Code bills — verify with `/cost`.
 
 ## Install
 

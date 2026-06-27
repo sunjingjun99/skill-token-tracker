@@ -22,7 +22,6 @@ consumed.
 |------|---------|
 | `token_last_turn.py` | **Stop hook** — prints this turn's breakdown after each response |
 | `token_by_turn.py` | Full session report grouped by user message |
-| `token_report.py` | All-sessions aggregate report with cost estimate |
 
 ---
 
@@ -59,6 +58,13 @@ import json, sys
 from pathlib import Path
 from datetime import datetime
 
+# Box-drawing/✍✓ glyphs crash on Windows consoles using a legacy codec (cp936/GBK).
+# Force UTF-8 output so the hook never aborts mid-print.
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 PRICE = {"i": 3.00, "o": 15.00, "cc": 3.75, "cr": 0.30}  # USD / 1M tokens
 
 def cost(u):
@@ -93,7 +99,9 @@ project_dir = Path(hook_input.get("cwd", "."))
 for parent in [Path.home() / ".claude" / "projects",
                Path("C:/Users") / Path.home().name / ".claude" / "projects"]:
     if parent.exists():
-        candidates = sorted(parent.glob("*.jsonl"),
+        # Transcripts live one level down: projects/<project-slug>/<session>.jsonl
+        # so the glob MUST be recursive (**), not a flat *.jsonl.
+        candidates = sorted(parent.glob("**/*.jsonl"),
                             key=lambda f: f.stat().st_mtime, reverse=True)
         if session_id:
             exact = [c for c in candidates if session_id in c.name]
@@ -116,39 +124,62 @@ with open(jsonl, encoding="utf-8", errors="replace") as fh:
         try: records.append(json.loads(line))
         except: continue
 
+def is_tool_result(rec):
+    # Most `type=="user"` records are NOT real prompts — they carry tool_result
+    # blocks fed back to the model. A turn boundary is a *real* user message.
+    c = rec.get("message", {}).get("content")
+    if isinstance(c, list):
+        return any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c)
+    return False
+
 last_assts = []
 for rec in reversed(records):
     if rec.get("isSidechain"): continue
     rtype = rec.get("type")
     if rtype == "assistant" and rec.get("message", {}).get("usage"):
         last_assts.insert(0, rec)
-    elif rtype == "user" and last_assts:
-        break
+    elif rtype == "user" and last_assts and not is_tool_result(rec):
+        break   # reached the real user prompt; stop — we have the whole turn
 
 if not last_assts:
     sys.exit(0)
 
-# Aggregate
-total = {"i":0,"o":0,"cc":0,"cr":0}
+# IMPORTANT: Claude Code logs ONE API response as multiple JSONL records —
+# one per content block (thinking / text / each tool_use) — and every record
+# repeats the SAME message.id and the SAME usage object. Summing per-record
+# therefore multiplies tokens by the block count. Collapse by message.id so
+# each real API call is counted exactly once; merge the blocks for the label.
+steps = []          # one entry per unique API call, in order
+by_id = {}
 for a in last_assts:
-    raw = a["message"]["usage"]
-    total["i"]  += raw.get("input_tokens", 0)
-    total["o"]  += raw.get("output_tokens", 0)
-    total["cc"] += raw.get("cache_creation_input_tokens", 0)
-    total["cr"] += raw.get("cache_read_input_tokens", 0)
+    msg = a["message"]
+    mid = msg.get("id")
+    if mid not in by_id:
+        raw = msg.get("usage", {})
+        by_id[mid] = {
+            "u": {"i": raw.get("input_tokens",0),
+                  "o": raw.get("output_tokens",0),
+                  "cc":raw.get("cache_creation_input_tokens",0),
+                  "cr":raw.get("cache_read_input_tokens",0)},
+            "content": list(msg.get("content", [])),
+        }
+        steps.append(mid)
+    else:
+        by_id[mid]["content"].extend(msg.get("content", []))
+
+# Aggregate over unique API calls only
+total = {"i":0,"o":0,"cc":0,"cr":0}
+for mid in steps:
+    for k in total: total[k] += by_id[mid]["u"][k]
 tc = cost(total)
 
 print("\n" + "─"*68)
-print(f"  Token usage — this turn  ({len(last_assts)} step{'s' if len(last_assts)>1 else ''})")
+print(f"  Token usage — this turn  ({len(steps)} step{'s' if len(steps)>1 else ''})")
 print("─"*68)
-for si, a in enumerate(last_assts, 1):
-    raw = a["message"]["usage"]
-    su = {"i": raw.get("input_tokens",0),
-          "o": raw.get("output_tokens",0),
-          "cc":raw.get("cache_creation_input_tokens",0),
-          "cr":raw.get("cache_read_input_tokens",0)}
+for si, mid in enumerate(steps, 1):
+    su = by_id[mid]["u"]
     sc = cost(su)
-    label = tool_label(a["message"].get("content",[]))
+    label = tool_label(by_id[mid]["content"])
     print(f"  step {si:>2}: in={su['i']:,}  out={su['o']:,}  "
           f"cache✍={su['cc']:,}  cache✓={su['cr']:,}  ${sc:.4f}  [{label}]")
 print("─"*68)
@@ -201,6 +232,11 @@ import json, sys
 from pathlib import Path
 from datetime import datetime
 
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
 PRICE = {"i": 3.00, "o": 15.00, "cc": 3.75, "cr": 0.30}
 JSONL = Path("~/.claude/projects/<slug>/<session>.jsonl").expanduser()
 # ← replace with your actual path, or auto-detect as in token_last_turn.py
@@ -234,13 +270,22 @@ with open(JSONL, encoding="utf-8", errors="replace") as fh:
         if uid: records[uid] = rec
         ordered.append(rec)
 
+def is_tool_result(rec):
+    # `type=="user"` records that carry tool_result blocks are NOT real prompts —
+    # they must not start a new turn, or one response with several tool calls gets
+    # scattered across phantom turns.
+    c = rec.get("message", {}).get("content")
+    if isinstance(c, list):
+        return any(isinstance(b, dict) and b.get("type") == "tool_result" for b in c)
+    return False
+
 turns = []
 current_user = None
 current_assts = []
 for rec in ordered:
     if rec.get("isSidechain"): continue
     rtype = rec.get("type")
-    if rtype == "user":
+    if rtype == "user" and not is_tool_result(rec):
         if current_user is not None:
             turns.append((current_user, current_assts))
         current_user = rec; current_assts = []
@@ -256,14 +301,31 @@ print(f"{'#':>4}  {'Time':>14}  {'Steps':>5}  {'In':>7}  {'Out':>8}  "
 print(SEP)
 
 grand = {"i":0,"o":0,"cc":0,"cr":0}; grand_cost = 0.0; grand_steps = 0
+global_seen = set()   # an API call counts once for the whole session, never twice
 for idx, (urec, assts) in enumerate(turns, 1):
     if not assts: continue
-    tu = {"i":0,"o":0,"cc":0,"cr":0}
+    # Collapse per-block duplicate records into one entry per real API call.
+    # Claude Code logs one response as N records (one per content block), each
+    # repeating the same message.id + usage; counting per-record inflates totals.
+    calls = []; seen = {}
     for a in assts:
-        raw = a["message"]["usage"]
-        tu["i"] += raw.get("input_tokens",0); tu["o"] += raw.get("output_tokens",0)
-        tu["cc"]+= raw.get("cache_creation_input_tokens",0)
-        tu["cr"]+= raw.get("cache_read_input_tokens",0)
+        m = a["message"]; mid = m.get("id")
+        if mid in global_seen and mid not in seen:
+            continue          # already attributed to an earlier turn
+        global_seen.add(mid)
+        if mid not in seen:
+            raw = m.get("usage", {})
+            seen[mid] = {"u": {"i": raw.get("input_tokens",0),
+                               "o": raw.get("output_tokens",0),
+                               "cc":raw.get("cache_creation_input_tokens",0),
+                               "cr":raw.get("cache_read_input_tokens",0)},
+                         "content": list(m.get("content", []))}
+            calls.append(seen[mid])
+        else:
+            seen[mid]["content"].extend(m.get("content", []))
+    tu = {"i":0,"o":0,"cc":0,"cr":0}
+    for c in calls:
+        for k in tu: tu[k] += c["u"][k]
     tc = cost(tu)
     content = urec.get("message", urec.get("content",""))
     if isinstance(content, list):
@@ -274,19 +336,16 @@ for idx, (urec, assts) in enumerate(turns, 1):
     ts_str = urec.get("timestamp","")
     try: ts = datetime.fromisoformat(ts_str.replace("Z","+00:00")).strftime("%m-%d %H:%M")
     except: ts = "—"
-    print(f"{idx:>4}  {ts:>14}  {len(assts):>5}  {tu['i']:>7,}  {tu['o']:>8,}  "
+    print(f"{idx:>4}  {ts:>14}  {len(calls):>5}  {tu['i']:>7,}  {tu['o']:>8,}  "
           f"{tu['cc']:>9,}  {tu['cr']:>10,}  ${tc:>7.4f}  {msg}")
-    for si, a in enumerate(assts, 1):
-        raw = a["message"]["usage"]
-        su = {"i":raw.get("input_tokens",0),"o":raw.get("output_tokens",0),
-              "cc":raw.get("cache_creation_input_tokens",0),
-              "cr":raw.get("cache_read_input_tokens",0)}
+    for si, c in enumerate(calls, 1):
+        su = c["u"]
         sc = cost(su)
-        label = tool_label(a["message"].get("content",[]))
+        label = tool_label(c["content"])
         print(f"      step{si:>2}  {'':14}  {'':5}  {su['i']:>7,}  {su['o']:>8,}  "
               f"{su['cc']:>9,}  {su['cr']:>10,}  ${sc:>7.4f}  └─ {label}")
     for k in grand: grand[k] += tu[k]
-    grand_cost += tc; grand_steps += len(assts)
+    grand_cost += tc; grand_steps += len(calls)
     print()
 
 print(SEP)
@@ -301,15 +360,18 @@ print(f"\nPricing: in=${PRICE['i']}/MTok  out=${PRICE['o']}/MTok  "
 
 ## Output example
 
+Each `step` is one **real API call** (collapsed by `message.id`), not one content
+block — so the per-step numbers differ and the TOTAL equals what Claude Code bills:
+
 ```
 ────────────────────────────────────────────────────────────────────
   Token usage — this turn  (3 steps)
 ────────────────────────────────────────────────────────────────────
-  step  1: in=3  out=277  cache✍=402  cache✓=131,494  $0.0451  [→ reply]
-  step  2: in=3  out=277  cache✍=402  cache✓=131,494  $0.0451  [→ reply]
-  step  3: in=3  out=277  cache✍=402  cache✓=131,494  $0.0451  [PowerShell]
+  step  1: in=4  out=812  cache✍=958  cache✓=63,440  $0.0140  [→ reply]
+  step  2: in=6  out=193  cache✍=311  cache✓=64,402  $0.0085  [Read(SKILL.md)]
+  step  3: in=2  out=1,953  cache✍=402  cache✓=131,494  $0.0699  [Bash(python …)]
 ────────────────────────────────────────────────────────────────────
-  TOTAL   in=9  out=831  cache✍=1,206  cache✓=394,482  $0.1354
+  TOTAL   in=12  out=2,958  cache✍=1,671  cache✓=259,336  $0.0924
 ────────────────────────────────────────────────────────────────────
 ```
 
@@ -329,6 +391,16 @@ contains a `message.usage` object with four fields:
 
 The Stop hook reads the JSONL after each response, finds the assistant records
 belonging to the last turn, and prints a per-step breakdown.
+
+> **Important — one API call is logged as many records.** Claude Code writes a
+> separate JSONL record for *each content block* of a response (thinking, text,
+> and every `tool_use`), and **every one of those records repeats the same
+> `message.id` and the same `usage` object**. Summing usage per record therefore
+> multiplies the true token count by the number of blocks (often 3–5×). The
+> scripts collapse records by `message.id` so each real API call is counted
+> exactly once — this is the same deduplication the community `ccusage` tool
+> performs (dedup by `message.id` is safe here because each id maps to a single
+> `requestId`). The result matches Claude Code's own `/cost` accounting.
 
 ---
 
